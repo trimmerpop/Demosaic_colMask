@@ -4,7 +4,7 @@ import re
 
 from PyInstaller.utils.hooks import collect_data_files
 
-# 스크립트의 APP_VERSION 을 읽어 실행 파일 이름에 사용한다 (예: 'demosaic colMask v1.05.exe')
+# 스크립트의 APP_VERSION 을 읽어 실행 파일 이름에 사용한다 (예: 'demosaic colMask v1.06.exe')
 script_path = os.path.join(SPECPATH, 'demosaic colMask.py')
 with open(script_path, encoding='utf-8') as fp:
     matched = re.search(r'^APP_VERSION\s*=\s*(.+)$', fp.read(), re.M)

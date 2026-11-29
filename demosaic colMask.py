@@ -1,7 +1,17 @@
 import os
 import shutil
 import sys
+import bisect
+import collections
+import contextlib
+import copy
+import io
 import UnityPy
+from UnityPy.enums import ClassIDType
+from UnityPy.files import SerializedFile
+from UnityPy.helpers.CompressionHelper import COMPRESSION_MAP, DECOMPRESSION_MAP
+from UnityPy.helpers.UnityVersion import UnityVersion
+from UnityPy.streams import EndianBinaryReader, EndianBinaryWriter
 import tkinter as tk
 import zipfile
 import tempfile
@@ -15,7 +25,7 @@ from packaging import version
 from tkinter import ttk, filedialog, messagebox
 
 # 프로그램 버전 (릴리스 시 이 값만 올리면 창 타이틀과 실행 파일 이름에 반영됩니다)
-APP_VERSION = "1.05"
+APP_VERSION = "1.06"
 # Mosaic 인식 키워드
 KEYWORDS = ["mos", "moz", "masi", "maz", "pixel", "censor", "ピクセル", "モザイク"]
 # white list 키워드 패턴
@@ -29,6 +39,12 @@ KEYWORDS = ["mos", "moz", "masi", "maz", "pixel", "censor", "ピクセル", "モ
 WHITE_LIST_PATTERN = ["Atmospher", "pixelMorph", "Antialias", "Subpixel"]
 # 스캔 대상 에셋 파일 확장자
 ASSET_EXTENSIONS = (".assets", ".bundle", ".unity3d", ".sharedAssets", ".resS", ".dat")
+# 읽기 전용(스트리밍) 스캔에서 번들 내부 노드를 가리킬 때 쓰는 구분자.
+# Windows 파일 이름에는 '::' 를 쓸 수 없으므로 가상 경로로 안전하게 사용할 수 있다.
+BUNDLE_NODE_SEPARATOR = "::"
+# 대용량 번들 스트리밍 리더가 캐시에 보관하는 블록 데이터의 최대 크기.
+# (측정: 8 GiB 비압축 번들 전체를 스캔할 때 48 MiB 캐시로 충분했다)
+STREAM_BLOCK_CACHE_SIZE = 48 * 1024 * 1024
 # 아이콘 파일 (창 아이콘 / PyInstaller 실행 파일 아이콘에 사용)
 ICON_FILE = "demosaic colMask.ico"
 
@@ -37,6 +53,687 @@ def get_resource_path(filename):
     """번들(PyInstaller) 또는 스크립트 디렉터리에서 리소스 파일의 절대 경로를 반환합니다."""
     base_dir = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base_dir, filename)
+
+
+def make_bundle_node_path(bundle_path, node_path):
+    """번들 내부 노드(예: resources.assets)를 가리키는 가상 경로를 만듭니다."""
+    return f"{bundle_path}{BUNDLE_NODE_SEPARATOR}{node_path}"
+
+
+def split_bundle_node_path(path):
+    """가상 경로를 (번들 경로, 노드 이름)으로 분리합니다. 일반 경로면 노드는 None입니다."""
+    if BUNDLE_NODE_SEPARATOR in path:
+        bundle_path, node_path = path.split(BUNDLE_NODE_SEPARATOR, 1)
+        return bundle_path, node_path
+    return path, None
+
+
+def is_readonly_path(path):
+    """메모리에 올릴 수 없어 '읽기 전용(스트리밍)' 모드로 스캔된 항목인지 반환합니다.
+
+    이런 항목은 원본 번들을 통째로 다시 쓰지 않고는 저장할 수 없으므로,
+    셰이더 교체(Replace with...) 같은 크기 변경 작업은 지원하지 않는다.
+    """
+    return split_bundle_node_path(path)[1] is not None
+
+
+def load_unitypy(source):
+    """UnityPy.load() 래퍼.
+
+    UnityPy 는 파일 파싱에 실패하면 아래 형식의 메시지를 stdout 으로 직접 출력한다.
+        Error parsing file '<경로>' as <FileType 번호>: <예외 메시지>
+    예를 들어 대용량 번들에서 MemoryError 가 발생하면 예외 메시지가 비어 있어
+    `as 1:` 뒤가 잘린 것처럼 보여 원인을 알 수 없다.
+
+    따라서 로딩 중 UnityPy 가 출력하는 내용은 일단 모아 두고,
+        - 로딩 실패: 이 출력은 버리고 예외를 그대로 올려보내
+                    호출한 쪽이 describe_unitypy_load_error() 로 원인을 기록한다.
+        - 로딩 성공: 비치명적 경고(의존성 파싱 실패 등)일 수 있으므로 그대로 출력한다.
+    """
+    sink = io.StringIO()
+    with contextlib.redirect_stdout(sink):
+        env = UnityPy.load(source)
+    messages = sink.getvalue()
+    if messages:
+        print(messages, end="")
+    return env
+
+
+def describe_unitypy_load_error(file_path, exc):
+    """UnityPy 로딩 예외를 사용자가 이해할 수 있는 한 줄 설명으로 변환합니다."""
+    if isinstance(exc, MemoryError):
+        size_text = ""
+        try:
+            size_text = f" ({os.path.getsize(file_path) / (1024 ** 3):.2f} GiB)"
+        except OSError:
+            pass
+        return (
+            f"not enough memory to load this file{size_text}. "
+            "UnityPy decompresses the whole bundle into RAM, so bundles of several GiB "
+            "cannot be opened (this file's contents are simply too large)"
+        )
+    message = str(exc).strip()
+    return message if message else type(exc).__name__
+
+
+class StreamWindow(io.IOBase):
+    """StreamingBundleReader 의 비압축 스트림 일부를 파일 객체처럼 노출합니다.
+
+    UnityPy 의 EndianBinaryReader 는 read()/seek()/tell() 만 있으면 동작하므로,
+    노드(예: resources.assets)를 메모리에 복사하지 않고 그대로 읽을 수 있다.
+    """
+
+    def __init__(self, reader, base, size):
+        self._reader = reader
+        self._base = base
+        self._size = size
+        self._position = 0
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self._position
+
+    def seek(self, offset, whence=0):
+        if whence == 0:
+            position = offset
+        elif whence == 1:
+            position = self._position + offset
+        elif whence == 2:
+            position = self._size + offset
+        else:
+            raise ValueError(f"invalid whence: {whence}")
+        self._position = max(0, min(position, self._size))
+        return self._position
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            size = self._size - self._position
+        size = min(size, self._size - self._position)
+        if size <= 0:
+            return b""
+        data = self._reader.read_at(self._base + self._position, size)
+        self._position += len(data)
+        return data
+
+
+class StreamingBundleReader:
+    """대용량 UnityFS 번들을 메모리에 올리지 않고 블록 단위로 읽는 '읽기 전용' 리더.
+
+    UnityPy 의 BundleFile 은 로딩할 때 번들 전체(비압축 기준)를 하나의 bytes 로
+    결합하므로, 압축 해제 크기가 수 GiB 인 번들은 MemoryError 로 열 수 없다.
+    이 클래스는 헤더와 블록 테이블(수백 KB)만 읽고, 실제 데이터는 필요한
+    128 KiB 블록만 그때그때 압축 해제(LRU 캐시)해서 읽는다. 쓰기는 지원하지 않는다.
+    """
+
+    def __init__(self, path, cache_size=STREAM_BLOCK_CACHE_SIZE):
+        self.path = path
+        self._file = open(path, "rb")
+        self._cache = collections.OrderedDict()  # {block index: decompressed bytes}
+        self._cache_size = cache_size
+        self._cache_bytes = 0
+        try:
+            self._read_header()
+        except Exception:
+            self._file.close()
+            raise
+
+    def _read_header(self):
+        """UnityFS 헤더와 블록/노드 테이블만 읽습니다."""
+        reader = EndianBinaryReader(self._file)
+        self.signature = reader.read_string_to_null()
+        self.header_version = reader.read_u_int()
+        self.version_player = reader.read_string_to_null()
+        self.version_engine = reader.read_string_to_null()
+        self.size = reader.read_long()
+        compressed_info_size = reader.read_u_int()
+        uncompressed_info_size = reader.read_u_int()
+        self.dataflags = reader.read_u_int()
+
+        # 암호화(UnityCN) 번들은 블록 데이터 앞에 복호화 정보가 추가되어 오프셋이 달라진다.
+        # 잘못 해석하지 않도록 명확한 오류로 막는다.
+        if self._uses_new_archive_flags():
+            if self.dataflags & 0x1400:
+                raise NotImplementedError("encrypted asset bundle is not supported")
+        elif self.dataflags & 0x200:
+            raise NotImplementedError("encrypted asset bundle is not supported")
+
+        if self.header_version >= 7:
+            reader.align_stream(16)
+        info_start = reader.Position
+        self._file.seek(info_start)
+        compression = self.dataflags & 0x3F
+        if compression not in DECOMPRESSION_MAP:
+            raise NotImplementedError(f"unsupported block info compression: {compression}")
+        info_bytes = DECOMPRESSION_MAP[compression](
+            self._file.read(compressed_info_size), uncompressed_info_size
+        )
+
+        info = EndianBinaryReader(info_bytes, offset=info_start)
+        self.hash16 = info.read_bytes(16)  # uncompressedDataHash (쓰기 시 그대로 보존)
+        self.blocks = []  # [(uncompressed_size, compressed_size, flags)]
+        for _ in range(info.read_int()):
+            self.blocks.append((info.read_u_int(), info.read_u_int(), info.read_u_short()))
+        self.nodes = []  # [(offset, size, flags, path)]
+        for _ in range(info.read_int()):
+            self.nodes.append(
+                (info.read_long(), info.read_long(), info.read_u_int(), info.read_string_to_null())
+            )
+
+        # 블록 데이터는 블록 정보 바로 뒤에서 시작하며, 신형 플래그(0x200)면 16바이트 정렬된다.
+        self._data_offset = info_start + compressed_info_size
+        if self._uses_new_archive_flags() and self.dataflags & 0x200:
+            self._data_offset += (16 - self._data_offset % 16) % 16
+
+        self._cum_compressed = [0]
+        self._cum_uncompressed = [0]
+        for uncompressed_size, compressed_size, _flags in self.blocks:
+            self._cum_compressed.append(self._cum_compressed[-1] + compressed_size)
+            self._cum_uncompressed.append(self._cum_uncompressed[-1] + uncompressed_size)
+        self.uncompressed_size = self._cum_uncompressed[-1]
+
+    def _uses_new_archive_flags(self):
+        """UnityPy 의 BundleFile.read_fs 와 같은 규칙으로 플래그 집합을 판별합니다."""
+        try:
+            version = UnityVersion.from_str(self.version_engine)
+        except ValueError:
+            return False
+        current = (version.major, version.minor, version.build)
+        if current < (2020,):
+            return False
+        if current[0] == 2020:
+            return current >= (2020, 3, 34)
+        if current[0] == 2021:
+            return current >= (2021, 3, 2)
+        if current[0] == 2022:
+            return current >= (2022, 1, 1)
+        return True
+
+    def _block(self, index):
+        """블록 하나를 압축 해제해 반환합니다(LRU 캐시)."""
+        cached = self._cache.get(index)
+        if cached is not None:
+            self._cache.move_to_end(index)
+            return cached
+        uncompressed_size, compressed_size, flags = self.blocks[index]
+        self._file.seek(self._data_offset + self._cum_compressed[index])
+        raw = self._file.read(compressed_size)
+        compression = flags & 0x3F
+        if compression not in DECOMPRESSION_MAP:
+            raise NotImplementedError(f"unsupported block compression: {compression}")
+        data = DECOMPRESSION_MAP[compression](raw, uncompressed_size)
+        self._cache[index] = data
+        self._cache_bytes += len(data)
+        while self._cache_bytes > self._cache_size and len(self._cache) > 1:
+            _evicted_index, evicted = self._cache.popitem(last=False)
+            self._cache_bytes -= len(evicted)
+        return data
+
+    def read_at(self, position, size):
+        """비압축 스트림의 position 에서 size 바이트를 읽습니다."""
+        if position >= self.uncompressed_size or size <= 0:
+            return b""
+        end = min(position + size, self.uncompressed_size)
+        index = bisect.bisect_right(self._cum_uncompressed, position) - 1
+        chunks = []
+        while position < end:
+            block = self._block(index)
+            offset = position - self._cum_uncompressed[index]
+            take = min(end - position, len(block) - offset)
+            chunks.append(block[offset:offset + take])
+            position += take
+            index += 1
+        return b"".join(chunks)
+
+    def find_node(self, node_path):
+        for offset, size, flags, path in self.nodes:
+            if path == node_path:
+                return offset, size, flags
+        raise KeyError(node_path)
+
+    def serialized_node_paths(self):
+        """SerializedFile 로 파싱 가능한 노드 이름 목록(리소스/스트림 데이터 제외)."""
+        return [
+            path
+            for _offset, _size, _flags, path in self.nodes
+            if not path.lower().endswith((".ress", ".resource"))
+        ]
+
+    def open_node(self, node_path):
+        """노드 하나를 읽기 위한 파일 객체(StreamWindow)를 반환합니다."""
+        offset, size, _flags = self.find_node(node_path)
+        return StreamWindow(self, offset, size)
+
+    # --- 읽기 전용 패치(writer)에서 쓰는 공개 접근자 ---
+
+    @property
+    def data_offset(self):
+        """원본 파일에서 첫 블록의 압축 데이터가 시작하는 위치."""
+        return self._data_offset
+
+    @property
+    def compressed_total(self):
+        """모든 블록의 압축 데이터 크기 합계."""
+        return self._cum_compressed[-1]
+
+    def compressed_offset(self, index):
+        """원본 파일에서 index 번째 블록의 압축 데이터 위치."""
+        return self._data_offset + self._cum_compressed[index]
+
+    def block_data(self, index):
+        """index 번째 블록의 압축 해제된 데이터(캐시됨)."""
+        return self._block(index)
+
+    def block_index_for(self, position):
+        """비압축 스트림 위치가 속한 블록 인덱스."""
+        return bisect.bisect_right(self._cum_uncompressed, position) - 1
+
+    def block_stream_offset(self, index):
+        """index 번째 블록의 비압축 스트림 시작 위치."""
+        return self._cum_uncompressed[index]
+
+    def close(self):
+        self._file.close()
+        self._cache.clear()
+        self._cache_bytes = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+        return False
+
+
+def scan_bundle_readonly(bundle_path, on_progress=None):
+    """메모리에 올릴 수 없는 UnityFS 번들을 블록 스트리밍(읽기 전용)으로 스캔합니다.
+
+    반환값은 일반 스캔과 같은 (셰이더 이름, path_id, 경로) 튜플 리스트이며,
+    경로는 '<번들 경로>::<노드 이름>' 형태의 가상 경로다(is_readonly_path 참고).
+    원본 파일은 전혀 수정하지 않는다.
+    """
+    found_shaders = []
+    with StreamingBundleReader(bundle_path) as reader:
+        if reader.signature != "UnityFS":
+            raise NotImplementedError(f"unsupported bundle signature: {reader.signature}")
+        node_paths = reader.serialized_node_paths()
+        for index, node_path in enumerate(node_paths):
+            try:
+                asset_file = SerializedFile(
+                    EndianBinaryReader(reader.open_node(node_path)), parent=None, name=node_path
+                )
+            except Exception as e:
+                print(f"    -> {node_path}: cannot be parsed ({describe_unitypy_load_error(bundle_path, e)})")
+                if on_progress:
+                    on_progress(index + 1, len(node_paths))
+                continue
+            virtual_path = make_bundle_node_path(bundle_path, node_path)
+            for obj in asset_file.objects.values():
+                if obj.class_id != ClassIDType.Shader:
+                    continue
+                try:
+                    tree = obj.read_typetree()
+                    shader_name = str(tree.get("m_Name") or "").strip()
+                    if not shader_name:
+                        parsed_form = tree.get("m_ParsedForm") or {}
+                        shader_name = str(parsed_form.get("m_Name") or "Unknown Shader")
+                except Exception:
+                    shader_name = "Unknown Shader"
+                found_shaders.append((shader_name, obj.path_id, virtual_path))
+            if on_progress:
+                on_progress(index + 1, len(node_paths))
+    return found_shaders
+
+
+class BundlePatchError(Exception):
+    """읽기 전용 번들에 대한 크기 보존 패치를 수행할 수 없을 때 발생합니다."""
+
+
+class BundlePatchSizeError(BundlePatchError):
+    """수정 결과의 크기가 달라져 '크기 보존' 패치가 불가능할 때 발생합니다."""
+
+
+def collect_colmask_values(tree):
+    """typetree 에서 colMask 값 목록을 추출합니다."""
+    values = []
+    for subshader in (tree.get("m_ParsedForm") or {}).get("m_SubShaders", []):
+        for shader_pass in subshader.get("m_Passes", []):
+            for value in (shader_pass.get("m_State") or {}).values():
+                if hasattr(value, "get") and hasattr(value.get("colMask"), "get"):
+                    values.append(value["colMask"].get("val"))
+    return values
+
+
+def zero_colmask_values(tree):
+    """typetree 의 colMask 값을 0 으로 바꾸고, 변경한 항목 개수를 반환합니다."""
+    changed = 0
+    for subshader in (tree.get("m_ParsedForm") or {}).get("m_SubShaders", []):
+        for shader_pass in subshader.get("m_Passes", []):
+            for value in (shader_pass.get("m_State") or {}).values():
+                if not hasattr(value, "get"):
+                    continue
+                col_mask = value.get("colMask")
+                if hasattr(col_mask, "get") and col_mask.get("val", 0) > 0:
+                    col_mask["val"] = 0
+                    changed += 1
+    return changed
+
+
+def find_typetree_differences(first, second, path="", found=None):
+    """두 typetree 를 재귀 비교해 서로 다른 항목의 경로 목록을 반환합니다(패치 검증용)."""
+    found = [] if found is None else found
+    if isinstance(first, dict) and isinstance(second, dict):
+        for key in set(first) | set(second):
+            if key not in first or key not in second:
+                found.append(f"{path}/{key}")
+            else:
+                find_typetree_differences(first[key], second[key], f"{path}/{key}", found)
+    elif isinstance(first, (list, tuple)) and isinstance(second, (list, tuple)):
+        if len(first) != len(second):
+            found.append(f"{path} (length {len(first)} != {len(second)})")
+        for index, (left, right) in enumerate(zip(first, second)):
+            find_typetree_differences(left, right, f"{path}[{index}]", found)
+    elif first != second:
+        found.append(path)
+    return found
+
+
+def _build_bundle_header(reader, compressed_info_size, uncompressed_info_size, total_size):
+    """UnityFS 헤더(+헤더 정렬 패딩)를 바이트로 만듭니다.
+
+    UnityFS 의 헤더/블록 정보/노드 테이블은 플랫폼과 무관하게 big-endian 이다.
+    (UnityPy 의 BundleFile.save_fs 도 기본 endian(">") 으로 기록한다.)
+    """
+    writer = EndianBinaryWriter()
+    writer.write_string_to_null(reader.signature)
+    writer.write_u_int(reader.header_version)
+    writer.write_string_to_null(reader.version_player)
+    writer.write_string_to_null(reader.version_engine)
+    writer.write_long(total_size)
+    writer.write_u_int(compressed_info_size)
+    writer.write_u_int(uncompressed_info_size)
+    writer.write_u_int(reader.dataflags)
+    if reader.header_version >= 7:
+        writer.align_stream(16)
+    return writer.bytes
+
+
+def _write_patched_bundle(reader, output_path, patches, on_progress=None):
+    """수정된 블록만 다시 압축하고, 나머지 블록은 원본 압축 바이트를 그대로 복사해 새 번들을 씁니다.
+
+    patches: {block index: {블록 내 오프셋: 새 바이트}}
+    반환값: 새 번들의 전체 크기(바이트)
+    """
+    replacements = {}
+    new_blocks = []
+    for index, (uncompressed_size, compressed_size, flags) in enumerate(reader.blocks):
+        edits = patches.get(index)
+        if edits is None:
+            new_blocks.append((uncompressed_size, compressed_size, flags))
+            continue
+        data = bytearray(reader.block_data(index))
+        for offset, value in edits.items():
+            if offset >= len(data):
+                raise BundlePatchError(f"patch offset {offset} is outside block {index}")
+            data[offset] = value
+        switch = flags & 0x3F
+        new_flags = flags
+        if switch == 0:
+            payload = bytes(data)
+        else:
+            compress = COMPRESSION_MAP.get(switch)
+            if compress is None:
+                raise BundlePatchError(f"unsupported block compression: {switch}")
+            payload = compress(bytes(data))
+            if len(payload) >= len(data):
+                # UnityPy 와 같은 규칙: 압축이 이득이 없으면 무압축으로 저장한다.
+                payload = bytes(data)
+                new_flags = flags ^ switch
+        replacements[index] = payload
+        new_blocks.append((len(data), len(payload), new_flags))
+
+    # 블록/노드 정보 테이블을 다시 만든다(블록별 압축 크기가 바뀌었으므로 필수).
+    # UnityFS 의 테이블은 big-endian 이므로 기본 endian(">") 으로 기록한다.
+    info = EndianBinaryWriter()
+    info.write_bytes(reader.hash16)
+    info.write_int(len(new_blocks))
+    for uncompressed_size, compressed_size, flags in new_blocks:
+        info.write_u_int(uncompressed_size)
+        info.write_u_int(compressed_size)
+        info.write_u_short(flags)
+    info.write_int(len(reader.nodes))
+    for offset, size, flags, path in reader.nodes:
+        info.write_long(offset)
+        info.write_long(size)
+        info.write_u_int(flags)
+        info.write_string_to_null(path)
+    info_bytes = info.bytes
+    info_switch = reader.dataflags & 0x3F
+    if info_switch not in COMPRESSION_MAP:
+        raise BundlePatchError(f"unsupported block info compression: {info_switch}")
+    info_compressed = COMPRESSION_MAP[info_switch](info_bytes)
+
+    # 전체 크기를 먼저 계산한 뒤 헤더를 한 번에 기록한다(크기 필드를 되돌아가 고치지 않기 위함).
+    header = _build_bundle_header(reader, len(info_compressed), len(info_bytes), 0)
+    data_start = len(header) + len(info_compressed)
+    if reader._uses_new_archive_flags() and reader.dataflags & 0x200:
+        data_start += (16 - data_start % 16) % 16
+    trailing_size = reader.size - (reader.data_offset + reader.compressed_total)
+    if trailing_size < 0:
+        raise BundlePatchError("bundle header size is smaller than its block data")
+    total_size = data_start + sum(block[1] for block in new_blocks) + trailing_size
+    header = _build_bundle_header(reader, len(info_compressed), len(info_bytes), total_size)
+
+    with open(output_path, "wb") as out, open(reader.path, "rb") as source:
+        out.write(header)
+        out.write(info_compressed)
+        out.write(b"\0" * (data_start - len(header) - len(info_compressed)))
+        for index, (_uncompressed_size, compressed_size, _flags) in enumerate(new_blocks):
+            payload = replacements.get(index)
+            if payload is not None:
+                out.write(payload)
+            else:
+                source.seek(reader.compressed_offset(index))
+                remaining = compressed_size
+                while remaining > 0:
+                    chunk = source.read(min(remaining, 4 * 1024 * 1024))
+                    if not chunk:
+                        raise BundlePatchError("unexpected end of source bundle")
+                    out.write(chunk)
+                    remaining -= len(chunk)
+            if on_progress:
+                on_progress(index + 1, len(new_blocks))
+        if trailing_size > 0:
+            source.seek(reader.data_offset + reader.compressed_total)
+            remaining = trailing_size
+            while remaining > 0:
+                chunk = source.read(min(remaining, 4 * 1024 * 1024))
+                if not chunk:
+                    raise BundlePatchError("unexpected end of source bundle")
+                out.write(chunk)
+                remaining -= len(chunk)
+
+    written = os.path.getsize(output_path)
+    if written != total_size:
+        raise BundlePatchError(f"written size {written} does not match expected {total_size}")
+    return total_size
+
+
+def _verify_patched_bundle(output_path, node_path, expectations, expected_uncompressed_size):
+    """새로 쓴 번들을 다시 열어, 대상 셰이더만 의도대로 바뀌었는지 검증합니다.
+
+    expectations: {path_id: (수정 전 typetree, 수정 후 typetree)}
+    """
+    with StreamingBundleReader(output_path) as reader:
+        if reader.uncompressed_size != expected_uncompressed_size:
+            raise BundlePatchError("patched bundle has a different uncompressed size")
+        asset_file = SerializedFile(
+            EndianBinaryReader(reader.open_node(node_path)), parent=None, name=node_path
+        )
+        for path_id, (original_tree, patched_tree) in expectations.items():
+            obj = asset_file.objects.get(path_id)
+            if obj is None:
+                raise BundlePatchError(f"shader (pathId:{path_id}) is missing from the patched bundle")
+            tree = obj.read_typetree()
+            remaining = [value for value in collect_colmask_values(tree) if value != 0]
+            if remaining:
+                raise BundlePatchError(
+                    f"shader (pathId:{path_id}) still has non-zero colMask values: {remaining[:4]}"
+                )
+            unexpected = [
+                path
+                for path in find_typetree_differences(original_tree, tree)
+                if not path.endswith("/colMask/val")
+            ]
+            if unexpected:
+                raise BundlePatchError(
+                    f"shader (pathId:{path_id}) changed in unexpected fields: {unexpected[:4]}"
+                )
+            if find_typetree_differences(patched_tree, tree):
+                raise BundlePatchError(f"shader (pathId:{path_id}) does not match the patched typetree")
+
+
+def _ensure_writable(path):
+    """대상 파일을 실제로 덮어쓸 수 있는지 미리 확인합니다(읽기 전용/사용 중 사전 차단)."""
+    try:
+        with open(path, "r+b"):
+            pass
+    except OSError as e:
+        raise BundlePatchError(
+            f"cannot write to '{os.path.basename(path)}' ({e}). "
+            "Close the game (or any program that has this file open) and try again."
+        ) from e
+
+
+def patch_bundle_colmask(bundle_path, node_path, path_ids, backup=True, on_progress=None):
+    """읽기 전용(대용량) 번들의 셰이더에 colMask=0 을 '크기 보존' 방식으로 적용합니다.
+
+    번들 전체를 RAM 에 올리지 않는다. 변경된 바이트가 포함된 128 KiB 블록만 다시
+    압축하고 나머지 블록은 원본 압축 바이트를 그대로 복사해 새 파일을 만든 뒤,
+    다시 읽어 검증을 통과하면 원본과 교체한다(원본은 필요 시 `.bak` 으로 보관).
+
+    반환값: {'changed_objects': int, 'changed_blocks': int, 'size': int}
+    """
+    temp_path = bundle_path + ".patching"
+    try:
+        size_text = f" ({os.path.getsize(bundle_path) / (1024 ** 3):.2f} GiB)"
+    except OSError:
+        size_text = ""
+    # 대용량 작업 전에 쓰기 가능 여부를 먼저 확인한다(게임 실행 중이면 여기서 바로 실패).
+    _ensure_writable(bundle_path)
+    if os.path.exists(temp_path):
+        print(f"   -> Removing leftover temporary file: {os.path.basename(temp_path)}")
+        os.remove(temp_path)
+    print(f"   -> Rewriting {os.path.basename(bundle_path)}{size_text} "
+          f"(only changed blocks are recompressed)")
+
+    with StreamingBundleReader(bundle_path) as reader:
+        if reader.signature != "UnityFS":
+            raise BundlePatchError(f"unsupported bundle signature: {reader.signature}")
+        node_offset, _node_size, _node_flags = reader.find_node(node_path)
+        asset_file = SerializedFile(
+            EndianBinaryReader(reader.open_node(node_path)), parent=None, name=node_path
+        )
+
+        patches = {}       # {block index: {블록 내 오프셋: 새 바이트}}
+        expectations = {}  # {path_id: (수정 전 typetree, 수정 후 typetree)}
+        for path_id in path_ids:
+            path_id = int(path_id)
+            obj = asset_file.objects.get(path_id)
+            if obj is None:
+                raise BundlePatchError(f"shader (pathId:{path_id}) not found in {node_path}")
+            if obj.class_id != ClassIDType.Shader:
+                raise BundlePatchError(f"object (pathId:{path_id}) in {node_path} is not a Shader")
+            tree = obj.read_typetree()
+            original_tree = copy.deepcopy(tree)
+            if zero_colmask_values(tree) == 0:
+                continue  # 이미 0 이면 아무 것도 하지 않는다.
+            obj.save_typetree(tree)
+            new_data = bytes(obj.data or b"")
+            if len(new_data) != obj.byte_size:
+                raise BundlePatchSizeError(
+                    f"shader (pathId:{path_id}) changed size ({obj.byte_size} -> {len(new_data)} bytes). "
+                    "Only size-preserving colMask edits can be written to a read-only bundle."
+                )
+            raw_data = obj.get_raw_data()
+            base_position = node_offset + obj.byte_start
+            for offset in range(len(raw_data)):
+                if raw_data[offset] == new_data[offset]:
+                    continue
+                position = base_position + offset
+                block_index = reader.block_index_for(position)
+                block_offset = position - reader.block_stream_offset(block_index)
+                patches.setdefault(block_index, {})[block_offset] = new_data[offset]
+            expectations[path_id] = (original_tree, tree)
+
+        if not patches:
+            return {"changed_objects": 0, "changed_blocks": 0, "size": reader.size}
+
+        try:
+            total_size = _write_patched_bundle(reader, temp_path, patches, on_progress)
+        except BaseException:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+            raise
+        uncompressed_size = reader.uncompressed_size
+
+    # 원본 파일 핸들을 닫은 뒤에 검증하고 교체한다(Windows 파일 잠금 회피).
+    try:
+        _verify_patched_bundle(temp_path, node_path, expectations, uncompressed_size)
+    except BaseException:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        raise
+
+    backup_path = bundle_path + ".bak"
+    if backup and not os.path.exists(backup_path):
+        print(f"   -> Backing up original file to {os.path.basename(backup_path)}")
+        try:
+            shutil.copyfile(bundle_path, backup_path)
+            try:
+                shutil.copystat(bundle_path, backup_path)
+            except OSError:
+                pass
+        except OSError as e:
+            raise BundlePatchError(
+                f"could not create the backup '{os.path.basename(backup_path)}' ({e}). "
+                "The original bundle was not modified; "
+                f"the patched file is kept as '{os.path.basename(temp_path)}'."
+            ) from e
+
+    try:
+        os.replace(temp_path, bundle_path)
+    except OSError as e:
+        # 원본이 게임/백신 등에 잠겨 있으면 교체만 실패한다.
+        # 작업 결과를 잃지 않도록 '.patched' 이름으로 남기고, 원본은 그대로 둔다.
+        patched_path = bundle_path + ".patched"
+        try:
+            if os.path.exists(patched_path):
+                os.remove(patched_path)
+            os.replace(temp_path, patched_path)
+        except OSError:
+            patched_path = temp_path
+        backup_note = ""
+        if os.path.exists(backup_path):
+            backup_note = f" The original is backed up as '{os.path.basename(backup_path)}'."
+        raise BundlePatchError(
+            f"could not replace '{os.path.basename(bundle_path)}' ({e}). "
+            "The file is probably in use (close the game) - run again, or swap it manually: "
+            f"'{os.path.basename(patched_path)}' -> '{os.path.basename(bundle_path)}'. "
+            f"The original file is unchanged.{backup_note}"
+        ) from e
+
+    written_size = os.path.getsize(bundle_path)
+    if backup and os.path.exists(backup_path):
+        print(f"   -> Replaced {os.path.basename(bundle_path)} "
+              f"(backup: {os.path.basename(backup_path)})")
+    else:
+        print(f"   -> Replaced {os.path.basename(bundle_path)}")
+    return {"changed_objects": len(expectations), "changed_blocks": len(patches), "size": written_size}
 
 
 class DemosaicGUI:
@@ -179,6 +876,16 @@ class DemosaicGUI:
         self.progress_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(5, 0))
         self.progress_bar.grid_remove() # 초기에는 숨김
 
+        # 진행 상태는 워커 스레드가 '값만' 갱신하고, 위젯 갱신은 GUI 스레드의 폴러가 담당한다.
+        # (워커 스레드에서 master.after(...)로 위젯을 갱신하면 Tcl 명령 이름이 충돌해
+        #  "invalid command name ...configure" 오류가 나고 UI 가 멈출 수 있다.
+        #  대용량 번들 패치는 진행 콜백이 수만 번 호출된다.)
+        self._progress_max = 1
+        self._progress_value = 0
+        self._progress_visible = False
+        self._progress_gridded = False
+        self.master.after(100, self._poll_progress)
+
         # stdout 리디렉션
         self.log_queue = Queue()
         sys.stdout = self.QueueTextRedirector(self.log_queue)
@@ -217,6 +924,35 @@ class DemosaicGUI:
                 window.iconbitmap(sys.executable)
         except Exception as e:
             print(f"Could not apply window icon: {e}")
+
+    def update_progress_state(self, value=None, maximum=None, visible=None):
+        """진행 상태를 갱신합니다. 워커 스레드에서 안전하게 호출할 수 있습니다.
+
+        여기서는 값만 기록하고 Tk 위젯은 건드리지 않는다. 실제 위젯 갱신은
+        GUI 스레드의 _poll_progress() 가 주기적으로 수행한다.
+        """
+        if maximum is not None:
+            self._progress_max = max(1, int(maximum))
+        if value is not None:
+            self._progress_value = int(value)
+        if visible is not None:
+            self._progress_visible = bool(visible)
+
+    def _poll_progress(self):
+        """GUI 스레드에서만 호출되는 진행바 갱신 폴러."""
+        try:
+            if self._progress_visible and not self._progress_gridded:
+                self.progress_bar.grid()
+                self._progress_gridded = True
+            elif not self._progress_visible and self._progress_gridded:
+                self.progress_bar.config(value=0)
+                self.progress_bar.grid_remove()
+                self._progress_gridded = False
+            if self._progress_visible and self._progress_gridded:
+                self.progress_bar.config(maximum=self._progress_max, value=self._progress_value)
+        except tk.TclError:
+            return  # 창이 닫히는 중
+        self.master.after(100, self._poll_progress)
 
     def process_log_queue(self):
         """
@@ -340,12 +1076,12 @@ class DemosaicGUI:
                     is_valid = True
                 else:
                     # UnityPy로 열어서 유효한 에셋 파일인지 확인
-                    UnityPy.load(path)
+                    load_unitypy(path)
                     is_valid = True
             except zipfile.BadZipFile:
                 messagebox.showwarning("Invalid File", f"The dropped file is not a valid APK file:\n{os.path.basename(path)}")
             except Exception as e:
-                messagebox.showwarning("Unsupported File", f"The dropped file is not a supported Unity asset file or is corrupted:\n{os.path.basename(path)}\n\nError: {e}")
+                messagebox.showwarning("Unsupported File", f"The dropped file is not a supported Unity asset file or is corrupted:\n{os.path.basename(path)}\n\nError: {describe_unitypy_load_error(path, e)}")
 
         if not is_valid:
             return
@@ -451,7 +1187,7 @@ class DemosaicGUI:
             self.master.after(0, self.clear_treeview, self.selected_tree)
             
             self.master.after(0, self.toggle_buttons, False)
-            self.master.after(0, self.progress_bar.grid)
+            self.update_progress_state(value=0, visible=True)
 
             # 2. 모드 결정 및 APK 처리
             target_path = self.path_var.get()
@@ -523,13 +1259,15 @@ class DemosaicGUI:
 
             # 3. 실제 파일 스캔
             total_files = len(scan_targets)
-            self.master.after(0, self.progress_bar.config, {'maximum': total_files, 'value': 0})
+            self.update_progress_state(maximum=total_files, value=0, visible=True)
             print(f"Scanning {total_files} files for shaders...")
             found_shaders = []
+            skipped_files = []      # 로딩에 실패한 파일: (파일 경로, 예외)
+            readonly_files = []     # 메모리 부족으로 읽기 전용 모드로 스캔한 번들: (경로, 셰이더 수)
             for i, file_path in enumerate(scan_targets):
                 try:
                     with open(file_path, "rb") as f:
-                        env = UnityPy.load(f)
+                        env = load_unitypy(f)
                         for obj in env.objects:
                             if obj.type.name == "Shader":
                                 tree = obj.read_typetree()
@@ -542,18 +1280,34 @@ class DemosaicGUI:
                                 
                                 found_shaders.append((shader_name, obj.path_id, file_path))
                 except Exception as e:
-                    pass
+                    # 메모리 부족으로 통째로 올릴 수 없는 대용량 번들은
+                    # 블록 스트리밍 방식의 '읽기 전용' 모드로 대신 스캔한다.
+                    readonly_result = None
+                    if isinstance(e, MemoryError):
+                        readonly_result = self.scan_bundle_readonly_for_gui(file_path)
+                    if readonly_result is None:
+                        # 조용히 넘기면 사용자는 이유를 알 수 없으므로 원인을 모아 두었다가 기록한다.
+                        skipped_files.append((file_path, e))
+                    else:
+                        found_shaders.extend(readonly_result)
+                        readonly_files.append((file_path, len(readonly_result)))
                 
-                self.master.after(0, self.progress_bar.config, {'value': i + 1})
-                self.master.after(0, self.progress_bar.update)
+                self.update_progress_state(maximum=total_files, value=i + 1)
             
             self.all_shaders = found_shaders
             self.master.after(0, self.update_available_list)
             self.master.after(0, self.auto_select_mosaic_shaders)
             self.master.after(0, self.reset_and_reapply_suggestions)
-            self.master.after(0, self.progress_bar.config, {'value': 0})
-            self.master.after(0, self.progress_bar.grid_remove)
+            self.update_progress_state(visible=False)
             self.master.after(0, self.toggle_buttons, True)
+            if skipped_files:
+                print(f"[!] {len(skipped_files)} file(s) could not be loaded:")
+                for skipped_path, error in skipped_files:
+                    print(f"    - {os.path.basename(skipped_path)}: {describe_unitypy_load_error(skipped_path, error)}")
+            if readonly_files:
+                for readonly_path, shader_count in readonly_files:
+                    print(f"[i] {os.path.basename(readonly_path)}: READ-ONLY mode "
+                          f"({shader_count} shader(s), colMask edit only - shader replacement is not available)")
             print("Scan complete.")
 
         target_path = self.path_var.get()
@@ -566,6 +1320,33 @@ class DemosaicGUI:
         #self.scan_button.config(state="disabled") # 스캔 중 버튼 비활성화
         threading.Thread(target=_scan_task, args=(target_path,), daemon=True).start()
 
+    def scan_bundle_readonly_for_gui(self, bundle_path):
+        """메모리 부족으로 열 수 없는 번들을 Read-Only(블록 스트리밍) 모드로 스캔합니다.
+
+        성공하면 (셰이더 이름, path_id, 가상 경로) 리스트를 돌려주고,
+        스트리밍 스캔 자체가 불가능하면 None 을 돌려준다.
+        (None 이면 호출한 쪽이 '스캔 실패'로 기록한다.)
+        """
+        try:
+            size_text = f" ({os.path.getsize(bundle_path) / (1024 ** 3):.2f} GiB)"
+        except OSError:
+            size_text = ""
+        print(f"[i] {os.path.basename(bundle_path)}: not enough memory to load this file{size_text}")
+        print("    -> switching to READ-ONLY mode (block streaming, no write support)...")
+
+        def on_progress(done, total):
+            # 노드 단위 진행 상황(값만 기록하고 위젯은 GUI 폴러가 갱신)
+            self.update_progress_state(maximum=total, value=done)
+
+        try:
+            shaders = scan_bundle_readonly(bundle_path, on_progress)
+        except Exception as e:
+            print(f"    -> READ-ONLY scan failed: {describe_unitypy_load_error(bundle_path, e)}")
+            return None
+
+        print(f"    -> {len(shaders)} shader(s) found in READ-ONLY mode")
+        return shaders
+
     def clear_treeview(self, tree):
         for item in tree.get_children():
             tree.delete(item)
@@ -574,15 +1355,23 @@ class DemosaicGUI:
         self.clear_treeview(self.available_tree)
         filter_text = self.filter_var.get().lower()
         
-        selected_path_ids = {self.selected_tree.item(item)['values'][1] for item in self.selected_tree.get_children()}
+        # 같은 path_id 가 여러 파일/번들 노드에 존재할 수 있으므로 (path_id, 경로)로 비교한다.
+        selected_keys = {
+            (self.selected_tree.set(item, 'path_id'), self.selected_tree.set(item, 'fullpath'))
+            for item in self.selected_tree.get_children()
+        }
 
         for shader_name, path_id, file_path in self.all_shaders:
-            if path_id in selected_path_ids:
+            if (str(path_id), file_path) in selected_keys:
                 continue
             
             # 필터는 셰이더 이름과 파일 경로 모두에 적용
             if filter_text in shader_name.lower() or filter_text in file_path.lower():
-                self.available_tree.insert("", tk.END, values=(shader_name, path_id, os.path.basename(file_path), file_path))
+                file_label = os.path.basename(file_path)
+                if is_readonly_path(file_path):
+                    # 메모리에 올릴 수 없어 읽기 전용으로 스캔된 항목임을 목록에 표시한다.
+                    file_label += " (read-only)"
+                self.available_tree.insert("", tk.END, values=(shader_name, path_id, file_label, file_path))
         
         # 필터링 후, 기존 정렬 상태가 있다면 다시 적용
         sort_info = self._tree_sort_info.get(self.available_tree)
@@ -705,6 +1494,11 @@ class DemosaicGUI:
             item_id = tree.identify_row(event.y)
             if item_id in selection:
                 if tree == self.selected_tree:
+                    # 읽기 전용(대용량 번들) 항목은 파일 크기가 변하는 셰이더 교체를 지원하지 않는다.
+                    readonly_selection = all(
+                        is_readonly_path(tree.set(item, 'fullpath')) for item in selection
+                    )
+                    self.context_menu.entryconfigure(0, state=tk.DISABLED if readonly_selection else tk.NORMAL)
                     self.context_menu.post(event.x_root, event.y_root)
                 elif tree == self.available_tree:
                     self.available_context_menu.post(event.x_root, event.y_root)
@@ -760,6 +1554,22 @@ class DemosaicGUI:
         target_item_id = self.selected_tree.selection()[0]
         target_values = self.selected_tree.item(target_item_id, 'values')
         target_name, target_pid, _, _, target_fpath = target_values
+
+        # 읽기 전용 모드(대용량 번들) 항목은 셰이더 교체를 지원하지 않는다.
+        # (교체는 파일 크기를 바꾸므로 번들 전체를 다시 써야 하는데, 그 크기가 RAM 을 초과한다.)
+        if is_readonly_path(target_fpath):
+            print(f"[!] '{target_name}' is read-only (large bundle): shader replacement is not available.")
+            messagebox.showwarning(
+                "Read-only mode",
+                f"'{target_name}' is in READ-ONLY mode.\n\n"
+                f"{os.path.basename(target_fpath)}\n\n"
+                "This file is too large to load into memory, so it was scanned with block "
+                "streaming and cannot be rewritten.\n"
+                "Shader replacement (which changes the file size) is therefore not available "
+                "for this item.\n\n"
+                "Only 'colMask edit 0' (demosaic) is supported for read-only items.",
+            )
+            return
         
         win = tk.Toplevel(self.master)
         win.title("Select Source Shader")
@@ -867,6 +1677,8 @@ class DemosaicGUI:
 
             selected_shaders_info = []
             replacement_tasks = []
+            readonly_bundles = {}   # {가상 경로: [path_id, ...]} - 크기 보존 패치로 처리
+            readonly_targets = []   # 읽기 전용 모드라 셰이더 교체를 할 수 없는 항목 이름
 
             for item_id in selected_items:
                 values = self.selected_tree.item(item_id)['values']
@@ -878,6 +1690,10 @@ class DemosaicGUI:
                     source_values = self.replacement_map[item_id]
                     source_path_id = source_values[1]
                     source_file_path = source_values[3]
+                    if is_readonly_path(target_file_path) or is_readonly_path(source_file_path):
+                        # 셰이더 교체는 파일 크기를 바꾸므로 읽기 전용(대용량) 번들에서는 지원하지 않는다.
+                        readonly_targets.append(values[0])
+                        continue
                     replacement_tasks.append({
                         'target_file': target_file_path,
                         'target_pid': target_path_id,
@@ -887,8 +1703,27 @@ class DemosaicGUI:
                 else:
                     path_id = values[1]
                     full_path = values[4]
-                    if full_path:
+                    if full_path and is_readonly_path(full_path):
+                        # 읽기 전용 항목도 colMask 편집은 '크기 보존 패치'로 적용할 수 있다.
+                        readonly_bundles.setdefault(full_path, []).append(path_id)
+                    elif full_path:
                         selected_shaders_info.append({'path_id': path_id, 'file_path': full_path})
+
+            if readonly_targets:
+                for readonly_name in readonly_targets:
+                    print(f"[!] Skipped '{readonly_name}': read-only mode (large bundle) - shader replacement is not available.")
+                self.master.after(
+                    0,
+                    messagebox.showwarning,
+                    "Read-only mode",
+                    f"{len(readonly_targets)} replacement(s) were skipped.\n\n"
+                    "Shader replacement changes the file size, so it cannot be applied to items "
+                    "that were scanned in READ-ONLY mode (their bundle is too large to rewrite).\n"
+                    "Only 'colMask edit 0' (demosaic) is supported for read-only items.",
+                )
+                if not replacement_tasks and not selected_shaders_info and not readonly_bundles:
+                    self.master.after(0, self.toggle_buttons, True)
+                    return
 
             if replacement_tasks:
                 print("\nStarting shader replacement process...")
@@ -907,13 +1742,22 @@ class DemosaicGUI:
                 for file_path, path_ids in shaders_to_process.items():
                     self.process_asset_file(file_path, set(path_ids))
 
+            if readonly_bundles:
+                print("\nStarting READ-ONLY bundle demosaic (colMask) process...")
+                for virtual_path, path_ids in readonly_bundles.items():
+                    self.process_readonly_bundle(virtual_path, path_ids)
+
             # APK 모드에서 수정된 파일들을 원본 APK별로 그룹화
             modified_files_by_apk = {}
             if self.apk_map:
                 for original_apk_path, temp_dir in self.apk_map.items():
                     modified_files_by_apk[original_apk_path] = []
 
-                for modified_file_path in shaders_to_process.keys():
+                # 읽기 전용 번들은 가상 경로이므로 실제 번들 경로만 뽑아 함께 집계한다.
+                modified_paths = list(shaders_to_process.keys()) + [
+                    split_bundle_node_path(virtual_path)[0] for virtual_path in readonly_bundles
+                ]
+                for modified_file_path in modified_paths:
                     for original_apk_path, temp_dir in self.apk_map.items():
                         if modified_file_path.startswith(temp_dir):
                             modified_files_by_apk[original_apk_path].append(modified_file_path)
@@ -1017,7 +1861,7 @@ class DemosaicGUI:
         try:
             source_tree = None
             with open(source_file, "rb") as f:
-                env = UnityPy.load(f)
+                env = load_unitypy(f)
                 for obj in env.objects:
                     if obj.path_id == int(source_pid):
                         source_tree = obj.read_typetree()
@@ -1027,7 +1871,7 @@ class DemosaicGUI:
                 return
 
             modified = False
-            env_target = UnityPy.load(target_file)
+            env_target = load_unitypy(target_file)
             for obj in env_target.objects:
                 if obj.path_id == int(target_pid):
                     target_tree = obj.read_typetree()
@@ -1045,12 +1889,61 @@ class DemosaicGUI:
             if modified:
                 self.save_modified_file(target_file, self._serialize_env(env_target))
         except Exception as e:
-            print(f"    -> [Error] Failed to execute replacement: {e}")
+            print(f"    -> [Error] Failed to execute replacement: {describe_unitypy_load_error(target_file, e)}")
+
+    def process_readonly_bundle(self, virtual_path, path_ids):
+        """읽기 전용(대용량) 번들의 셰이더에 colMask=0 을 '크기 보존' 패치로 적용합니다.
+
+        번들 전체를 메모리에 올리지 않고, 변경된 바이트가 포함된 128 KiB 블록만 다시
+        압축한 뒤 나머지 블록은 원본 그대로 복사해 새 파일을 만든다. 새 파일을 다시 읽어
+        검증을 통과한 경우에만 원본과 교체하며, 원본은 필요 시 `.bak` 으로 보관한다.
+        """
+        bundle_path, node_path = split_bundle_node_path(virtual_path)
+        if node_path is None:
+            print(f"[!] Invalid read-only path: {virtual_path}")
+            return False
+        try:
+            size_text = f" ({os.path.getsize(bundle_path) / (1024 ** 3):.2f} GiB)"
+        except OSError:
+            size_text = ""
+        path_id_text = ",".join(str(path_id) for path_id in path_ids)
+        print(f"[+] READ-ONLY patch: {os.path.basename(bundle_path)}::{node_path}{size_text} "
+              f"(pathId:{path_id_text})")
+
+        def on_progress(done, total):
+            # 블록 단위 콜백이 수만 번 오므로 값만 기록한다(위젯 갱신은 GUI 폴러 담당).
+            self.update_progress_state(maximum=total, value=done)
+
+        self.update_progress_state(value=0, visible=True)
+        try:
+            result = patch_bundle_colmask(
+                bundle_path, node_path, path_ids,
+                backup=self.backup_var.get(), on_progress=on_progress,
+            )
+        except BundlePatchError as e:
+            print(f"    -> [Error] {e}")
+            self.master.after(0, messagebox.showerror, "Read-only patch failed", str(e))
+            return False
+        except Exception as e:
+            message = describe_unitypy_load_error(bundle_path, e)
+            print(f"    -> [Error] READ-ONLY patch failed: {message}")
+            self.master.after(0, messagebox.showerror, "Read-only patch failed", message)
+            return False
+        finally:
+            self.update_progress_state(visible=False)
+
+        if result["changed_objects"] == 0:
+            print("    -> nothing to change (colMask is already 0)")
+        else:
+            print(f"    -> patched {result['changed_objects']} shader(s), "
+                  f"{result['changed_blocks']} block(s) recompressed, "
+                  f"{result['size'] / (1024 ** 3):.2f} GiB written")
+        return True
 
     def process_asset_file(self, path, selected_path_ids):
         try:
             with open(path, "rb") as f:
-                env = UnityPy.load(f)
+                env = load_unitypy(f)
                 modified = False
 
                 for obj in env.objects:
@@ -1091,7 +1984,7 @@ class DemosaicGUI:
                 if modified:
                     self.save_modified_file(path, self._serialize_env(env))
         except Exception as e:
-            print(f"[✘] Failed to process or save {path}: {e}\n")
+            print(f"[✘] Failed to process or save {path}: {describe_unitypy_load_error(path, e)}\n")
 
     @staticmethod
     def _serialize_env(env) -> bytes:

@@ -24,6 +24,8 @@ This tool can operate in two modes:
     -   **APK Mode**: If a folder contains only `.apk` files, the tool automatically switches to APK mode, handling extraction and repacking.
 -   **User-Friendly GUI**: Provides a graphical interface to view, filter, and select shaders for modification.
 -   **File Backup**: Automatically creates `.bak` files for original assets before modification in Normal Mode.
+-   **Read-Only Fallback for Very Large Bundles**: If a bundle (e.g. a multi-GiB `data.unity3d`) cannot be loaded into memory, the tool scans it with block streaming in **read-only mode**. Its shaders are listed with a `(read-only)` file label and the mode is reported in the log.
+-   **Size-Preserving Patch for Read-Only Bundles**: `colMask edit 0` on a read-only item is written back without loading the bundle into RAM: only the 128 KiB blocks containing the changed bytes are recompressed, every other block is copied verbatim, and the new bundle is re-read and verified before it replaces the original. Shader replacement is not available for read-only items.
 
 ## Requirements
 
@@ -114,6 +116,7 @@ python verify_bundled_unitypy.py          # (optional) check the bundled UnityPy
 
 ## Important Notes
 
+-   **Bundles that are too large for memory are scanned read-only.** When UnityPy cannot load a bundle (out-of-memory, e.g. a 5+ GiB `data.unity3d`), the tool falls back to a block-streaming scan and logs that the file is handled in **READ-ONLY mode**. Its shaders show `(read-only)` in the **File** column. `colMask edit 0` (demosaic) is still applied: the tool recompresses only the 128 KiB blocks that contain the changed bytes, copies all other blocks verbatim, re-reads the result to verify it, and only then replaces the original (a `.bak` is kept when **Backup File** is checked). `Replace with...` changes the file size and is therefore not available for read-only items.
 -   Modifying shaders can sometimes lead to broken or invisible graphics. Always use the backup files to restore the original state if something goes wrong.
 -   Some asset files may be protected or have an unsupported format, which could cause errors during scanning or saving.
 -   In APK mode, the repacked APK is signed with a generic **debug key**.
